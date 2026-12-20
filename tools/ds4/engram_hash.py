@@ -13,6 +13,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import json
+import pathlib
+
 import numpy as np
 
 
@@ -98,7 +101,11 @@ def compressed_token_map(tokenizer_json: str) -> tuple[np.ndarray, int]:
         normalizers.Replace(Regex(r"[ \t\r\n]+"), " "), normalizers.Replace(Regex(r"^ $"), sentinel),
         normalizers.Strip(), normalizers.Replace(sentinel, " "),
     ])
-    n = tok.get_vocab_size(with_added_tokens=True)
+    # (tokenizers 1.x dropped get_vocab_size: the file's own vocabulary and added tokens give the same count - the
+    # largest id the model maps plus one, past either list)
+    _tj = json.loads(pathlib.Path(tokenizer_json).read_text(encoding="utf-8"))
+    _ids = list(((_tj.get("model") or {}).get("vocab") or {}).values()) + [a["id"] for a in (_tj.get("added_tokens") or [])]
+    n = max(_ids) + 1 if _ids else 0
     key_to_new: dict[str, int] = {}
     lookup = np.zeros(n, dtype=np.int64)
     for tid in range(n):
