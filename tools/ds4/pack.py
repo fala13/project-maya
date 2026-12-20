@@ -118,7 +118,7 @@ def tower_blocks(names) -> set:
     return {k.split(".")[2] for k in names if k.startswith("vision.blocks.")}
 
 
-def need(st: SafeTensors, t: dict) -> list[str]:
+def need(st: SafeTensors, t: dict, engram_external: bool = False) -> list[str]:
     """The tensors the engine reads; a missing one stops the pack here instead of the engine's start."""
     miss = []
     for li in range(t["num_hidden_layers"]):
@@ -129,11 +129,11 @@ def need(st: SafeTensors, t: dict) -> list[str]:
             # (a dense matrix as EXL3, or as BF16 / Q8_0 - fp8_dense.py's for a quant that kept DeepSeek's FP8)
             if not st.has(L + n) and not (n.endswith(".trellis") and st.has(L + n[:-len(".trellis")] + ".weight")):
                 miss.append(L + n)
-        if li in t["engram_layer_ids"] and not st.has(L + "engram.embed.weight"):
+        if li in t["engram_layer_ids"] and not engram_external and not st.has(L + "engram.embed.weight"):
             miss.append(L + "engram.embed.weight (shards 47 / 48 of the checkpoint the quant was made from: "
                         "deepseek-ai/DeepSeek-V4.1-Flash-1017 or "
                         "deepseek-ai/DeepSeek-V4.1-Flash-1214, whose tables differ)")
-        elif li in t["engram_layer_ids"] and st.t[L + "engram.embed.weight"][1] == "U8":
+        elif li in t["engram_layer_ids"] and not engram_external and st.t[L + "engram.embed.weight"][1] == "U8":
             # (a quant's own INT4 Engram tables, U8 + embed.scale: the tables are DeepSeek's, unchanged by the quant)
             miss.append(L + "engram.embed.weight: an INT4 (U8) layout the engine does not read - put DeepSeek's FP8 "
                         "shards 47 / 48 of the checkpoint the quant was made from "
@@ -194,6 +194,84 @@ def write_engram(out: pathlib.Path, model: pathlib.Path, t: dict):
         f.write(lay.flat_primes().astype("<i8").tobytes())
         f.write(lay.offsets().astype("<i8").tobytes())
     return len(lay.layer_ids), cols
+
+
+
+def engram_from_gguf(gguf_path, t):
+    """An external GGUF holding the Engram tables (unsloth's per_layer_token_embd: every layer's table in one tensor,
+    the same bytes a layer at a time) -> (the file's name, [(name, dtype, offset, bytes, dims), ...]) with each
+    engram layer's own rows as blk.<il>.engram_embd.weight, read in place.
+
+    The engine's reader takes an Engram table in Q6_K, Q5_K, IQ4_NL, MXFP8 or FP8 (ds4_packinfo.cpp), so a GGUF's
+    Q6_K tables serve an EXL3 pack too. The row counts must be the config's own: they are the same model's tables."""
+    import struct
+    path = pathlib.Path(gguf_path)
+    with path.open("rb") as f:
+        if f.read(4) != b"GGUF":
+            raise SystemExit("%s: not a GGUF file" % path)
+        version, ntensors, nkv = struct.unpack("<IQQ", f.read(20))
+
+        def rstr():
+            n, = struct.unpack("<Q", f.read(8))
+            return f.read(n).decode("utf-8", "replace")
+
+        # GGUF metadata value types: 0 U8, 1 I8, 2 U16, 3 I16, 4 U32, 5 I32, 6 F32, 7 BOOL, 8 STRING, 9 ARRAY,
+        # 10 U64, 11 I64, 12 F64
+        SIMPLE = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<B",
+                  10: "<Q", 11: "<q", 12: "<d"}
+
+        def rval(tp):
+            if tp == 8:
+                return rstr()
+            if tp == 9:
+                at, n = struct.unpack("<IQ", f.read(12))
+                return [rval(at) for _ in range(n)]
+            if tp in SIMPLE:
+                fmt = SIMPLE[tp]
+                return struct.unpack(fmt, f.read(struct.calcsize(fmt)))[0]
+            raise SystemExit("%s: GGUF value type %d" % (path, tp))
+
+        for _ in range(nkv):
+            rstr()
+            rval(struct.unpack("<I", f.read(4))[0])
+        infos = []
+        for _ in range(ntensors):
+            name = rstr()
+            nd, = struct.unpack("<I", f.read(4))
+            dims = [struct.unpack("<Q", f.read(8))[0] for _ in range(nd)]
+            typ, off = struct.unpack("<IQ", f.read(12))
+            infos.append((name, typ, dims, off))
+        pos = f.tell()
+        f.seek((pos + 31) // 32 * 32)
+        data_start = f.tell()
+
+    types = {14: ("Q6_K", 256, 210), 13: ("Q5_K", 256, 176), 20: ("IQ4_NL", 32, 18)}
+    rows_want = list(t["engram_num_embeddings"])
+    layers = list(t["engram_layer_ids"])
+    out, done = [], 0
+    for name, typ, dims, off in infos:
+        if typ not in types:
+            raise SystemExit("%s: %s is ggml type %d - the reader takes Q6_K, Q5_K or IQ4_NL" % (path, name, typ))
+        dt, per, bpb = types[typ]
+        if len(dims) != 2:
+            raise SystemExit("%s: %s has %d dimensions" % (path, name, len(dims)))
+        hd, total = dims[0], dims[1]
+        if total != sum(rows_want):
+            raise SystemExit("%s: %s holds %d rows, the config wants %d (a different model's tables?)"
+                             % (path, name, total, sum(rows_want)))
+        row_bytes = hd // per * bpb
+        start = 0
+        for il, n in zip(layers, rows_want):
+            out.append(("layers.%d.engram.embed.weight" % il, dt, data_start + off + start * row_bytes,
+                        n * row_bytes, [hd, n]))
+            start += n
+        done += 1
+    if done != 1:
+        raise SystemExit("%s: %d Engram tensor(s); one per_layer_token_embd expected" % (path, done))
+    # (the engine resolves every `file` entry as <model_dir>/<name>: a path relative to the pack is the usual
+    #  form, and an external file is reached from there by walking up first - "../.." and then its own path
+    #  without the leading slash)
+    return str(path), out
 
 
 def write_tokenizer(out: pathlib.Path, model: pathlib.Path):
@@ -359,6 +437,9 @@ def main() -> int:
                                      "and without DeepSeek's shard 1 beside it (default: <model>/../vision)")
     ap.add_argument("--drafter-experts", type=pathlib.Path,
                     help="expert-major Safetensors file of 3-bit EXL3 DSpark routed experts (requires a separate --out)")
+    ap.add_argument("--engram-gguf", type=pathlib.Path,
+                    help="a GGUF holding the model's Engram tables (Q6_K, Q5_K or IQ4_NL), read in place for a "
+                         "quant whose own Engram shards (47/48) are not on disk")
     a = ap.parse_args()
     model = pathlib.Path(a.model).expanduser().resolve()
     out = pathlib.Path(a.out).expanduser() if a.out else model / "maya-ds4"
@@ -387,7 +468,11 @@ def main() -> int:
              not (k.endswith(".weight") and k[:-len("weight")] + "trellis" in st.t) for k, v in st.t.items()):
         raise SystemExit("%s keeps dense weights in FP8: python tools/ds4/fp8_dense.py --model %s first" % (model, model))
     vis = vision_bf16(st, model, pathlib.Path(a.vision).expanduser().resolve() if a.vision else model.parent / "vision")
-    miss = need(st, t)
+    engram_ext = None
+    if a.engram_gguf:
+        engram_ext = engram_from_gguf(a.engram_gguf.expanduser().resolve(), t)
+        print("Engram tables: %s (read in place, %d layers)" % (engram_ext[0], len(engram_ext[1])))
+    miss = need(st, t, engram_external=engram_ext is not None)
     if miss:
         raise SystemExit("missing tensors:\n  " + "\n  ".join(miss[:20]))
     apart = type_ordered(st)
@@ -402,8 +487,15 @@ def main() -> int:
             raise SystemExit(f"--drafter-experts {donor}: {exc}") from exc
     out.mkdir(parents=True, exist_ok=True)
 
+    # (the engine reads an Engram table's geometry from engram.bin itself: the checkpoint's engram_* scalars in
+    #  ds4.txt are for the packer, and an engine build crashes with them present - a GGUF pack writes only
+    #  engram_layer_ids, so an EXL3 pack with external tables keeps exactly that here)
+    _ENGRAM_SCALARS = ("engram_num_embeddings", "engram_max_ngram_size", "engram_vocab_size", "engram_n_heads",
+                       "engram_head_dim", "engram_pad_token_id", "engram_compressed_vocab_size")
     with (out / "ds4.txt").open("w") as f:
         for k, v in t.items():
+            if k in _ENGRAM_SCALARS:
+                continue
             if isinstance(v, bool):
                 v = int(v)
             if isinstance(v, (int, float)):
@@ -426,6 +518,18 @@ def main() -> int:
             f.write("file %d %s\n" % (i, fn))
         for name, (fn, dt, shape, off, nb) in st.t.items():
             f.write("t %s %s %d %d %d %s\n" % (name, dt, st.files.index(fn), off, nb, " ".join(map(str, shape))))
+        if engram_ext is not None:
+            # (the engine joins <model_dir>/<name> literally - no "..", no absolute paths - so the external table is
+            #  reached through a link placed inside the pack folder)
+            _ext = pathlib.Path(engram_ext[0])
+            _link = out / "engram-tables.gguf"
+            if not _link.exists() or _link.resolve() != _ext.resolve():
+                if _link.is_symlink() or _link.exists():
+                    _link.unlink()
+                os.symlink(_ext, _link)
+            f.write("file %d %s\n" % (len(st.files), _link.name))
+            for nm, dt, off, nb, shape in engram_ext[1]:
+                f.write("t %s %s %d %d %d %s\n" % (nm, dt, len(st.files), off, nb, " ".join(map(str, shape))))
     nl, cols = write_engram(out / "engram.bin", model, t)
     tpl = write_tokenizer(out / "tokenizer", model)
     print("%s: %d tensors in %d files, Engram %d layers x %d hash columns -> %s" %
