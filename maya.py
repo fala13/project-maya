@@ -10960,8 +10960,13 @@ def set_up_ds4(a, prev: dict) -> Path | None:
         if not (gguf and ds4_earlier(m_pre, d)):
             if gguf:
                 ot = ds4_own_table(quant) if quant not in DS4_ABL + DS4_MAYA else None
-                if ot and ot in m_pre["files"] and (ds4_1214_ud(quant) or not (   # (1214: Maya's tables, always)
-                        (d / ot).is_file() and (d / ot).stat().st_size == m_pre["files"][ot])):
+                # (the quant's own table shard, there whole: it is read in place - for a 1214 variant too, whose
+                #  shard 7 holds the same Q6_K n-gram tables as Maya's pair of shards; nothing is downloaded and no
+                #  second 161 GB copy is written beside it.  unsloth's 1214 shard packs every layer's table into one
+                #  tensor, which pack_gguf.py's split_ple reads layer by layer)
+                own_whole = bool(ot and ot in m_pre["files"] and (d / ot).is_file() and
+                                 (d / ot).stat().st_size == m_pre["files"][ot])
+                if ot and ot in m_pre["files"] and not own_whole:
                     m_pre = ds4_trim_files(m_pre, [ot])
                 else:
                     ot = None
@@ -10998,9 +11003,10 @@ def set_up_ds4(a, prev: dict) -> Path | None:
     # every DeepSeek quant takes its n-gram tables from Maya's repo (Q6_K): unsloth's own table shard is left out unless
     # it is there whole already (nothing is downloaded twice), Maya-XS's tables are not among its model shards
     own_table = ds4_own_table(quant) if gguf and old is None and not shared and quant not in DS4_ABL + DS4_MAYA else None
-    # (unsloth's 1214 GGUFs: Maya's tables even where their own table file is here whole - the owner, 15 Dec 2026)
-    if own_table and own_table in m["files"] and (ds4_1214_ud(quant) or not (
-            (d / own_table).is_file() and (d / own_table).stat().st_size == m["files"][own_table])):
+    # (a quant's own table shard that is here whole is read in place - for a 1214 variant too, whose shard 7 holds
+    #  the same Q6_K n-gram tables as Maya's pair of shards: no 161 GB download, no second copy on the disk)
+    if own_table and own_table in m["files"] and not (
+            (d / own_table).is_file() and (d / own_table).stat().st_size == m["files"][own_table]):
         m = ds4_trim_files(m, [own_table])
     else:
         own_table = None
